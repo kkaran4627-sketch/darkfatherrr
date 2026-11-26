@@ -1,3 +1,7 @@
+# ============================================================
+# 🕵️ DARK-INFO BOT — RENDER READY
+# Local: polling | Render: webhook + health check + persistent disk
+# ============================================================
 import os
 import re
 import html
@@ -10,6 +14,7 @@ from datetime import datetime, timezone
 
 import httpx
 from dotenv import load_dotenv
+from aiohttp import web
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (
     Application,
@@ -26,14 +31,13 @@ from telegram.constants import ParseMode
 # ============================================================
 load_dotenv()
 
-TELEGRAM_TOKEN = ""
+TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "")
+DARK_API_URL   = "https://dark-info.site/test/api.php"
+DARK_API_KEY   = "Dark-info?008"
 
-DARK_API_URL = "https://dark-info.site/test/api.php"
-DARK_API_KEY = "Dark-info?008"
-
-ALLOWED_USERS = []      # [] = sab allowed | [123456789] = sirf ye log
-RATE_LIMIT = 10
-RATE_WINDOW = 60
+ALLOWED_USERS = []
+RATE_LIMIT    = 10
+RATE_WINDOW   = 60
 
 # ============================================================
 # 📝 LOGGING
@@ -47,9 +51,16 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("telegram").setLevel(logging.WARNING)
 
 # ============================================================
-# 🗄️ DATABASE (auto-migrate)
+# 🗄️ DATABASE — Persistent Disk (Render) / Local fallback
 # ============================================================
-conn = sqlite3.connect("history.db", check_same_thread=False)
+if os.path.isdir("/data") and os.access("/data", os.W_OK):
+    DB_PATH = "/data/history.db"
+    logger.info(f"📁 Using persistent disk DB: {DB_PATH}")
+else:
+    DB_PATH = "history.db"
+    logger.info(f"📁 Using local DB: {DB_PATH}")
+
+conn = sqlite3.connect(DB_PATH, check_same_thread=False)
 
 try:
     cols = [r[1] for r in conn.execute("PRAGMA table_info(history)").fetchall()]
@@ -256,8 +267,7 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "  Koi bhi 10-digit number bhejo\n"
         "  Example: <code>9876543210</code>\n\n"
         "👥 <b>Group Chat:</b>\n"
-        "  <code>/num 9876543210</code> bhejo\n"
-        "  (sirf isi command pe bot reply karega)\n\n"
+        "  <code>/num 9876543210</code> bhejo\n\n"
         "📌 <b>Commands</b>\n"
         "/start    — Main menu\n"
         "/num      — Group lookup\n"
@@ -302,7 +312,6 @@ async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 PHONE_RE = re.compile(r"[6-9]\d{9}")
 
 async def num_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Usage: /num 9876543210 — group aur private dono mein."""
     user = update.effective_user
 
     if not is_allowed(user.id):
@@ -440,7 +449,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     chat_type = update.effective_chat.type
 
-    # 🚫 GROUP me random messages pe CHUP raho
     if chat_type in ("group", "supergroup", "channel"):
         return
 
@@ -497,12 +505,9 @@ async def run_lookup(message_obj, user_id: int, phone: str, display_phone: str =
 
     try:
         data = await call_dark_api(phone)
-
-        # 🔍 DEBUG — API ka asli response terminal me dikhega
         logger.info(f"API RESPONSE for {phone}: {data}")
 
         formatted = format_dark_info(data, shown)
-
         if len(formatted) > 4000:
             formatted = formatted[:4000] + "\n…<i>truncated</i>"
 
@@ -537,14 +542,58 @@ async def run_lookup(message_obj, user_id: int, phone: str, display_phone: str =
         )
 
 # ============================================================
+# 🌐 WEBHOOK SERVER (Render)
+# ============================================================
+async def run_webhook(app: Application, port: int, webhook_url: str):
+    """Start aiohttp server with Telegram webhook + health check."""
+
+    await app.initialize()
+    await app.start()
+
+    await app.bot.set_webhook(
+        webhook_url,
+        allowed_updates=Update.ALL_TYPES,
+        drop_pending_updates=True,
+    )
+
+    async def telegram_webhook(request):
+        try:
+            data = await request.json()
+            update = Update.de_json(data, app.bot)
+            await app.update_queue.put(update)
+            return web.Response(text="OK")
+        except Exception:
+            logger.exception("Webhook processing error")
+            return web.Response(text="Error", status=500)
+
+    async def health(request):
+        return web.Response(text="OK")
+
+    async def root(request):
+        return web.Response(
+            text=f"🤖 Dark-Info Bot is running!\nWebhook: {webhook_url}"
+        )
+
+    web_app = web.Application()
+    web_app.router.add_get("/", root)
+    web_app.router.add_get("/health", health)
+    web_app.router.add_post("/webhook", telegram_webhook)
+
+    runner = web.AppRunner(web_app)
+    await runner.setup()
+    site = web.TCPSite(runner, "0.0.0.0", port)
+    await site.start()
+
+    logger.info(f"✅ Webhook server running on port {port}")
+    logger.info(f"✅ Webhook URL: {webhook_url}")
+
+    # Keep running forever
+    await asyncio.Event().wait()
+
+# ============================================================
 # 🏁 MAIN
 # ============================================================
-def main():
-    if not TELEGRAM_TOKEN:
-        print("❌ TELEGRAM_TOKEN set nahi hai! .env me daalo.")
-        return
-
-    asyncio.set_event_loop(asyncio.new_event_loop())
+def build_app() -> Application:
     app = Application.builder().token(TELEGRAM_TOKEN).build()
 
     app.add_handler(CommandHandler("start",   start_cmd))
@@ -555,8 +604,30 @@ def main():
     app.add_handler(CallbackQueryHandler(callback_handler))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
 
-    print("🤖 Dark-Info Bot chalu hai…")
-    app.run_polling(allowed_updates=Update.ALL_TYPES)
+    return app
+
+
+def main():
+    if not TELEGRAM_TOKEN:
+        print("❌ TELEGRAM_TOKEN set nahi hai!")
+        print("   Local: .env file me daalo")
+        print("   Render: Environment tab me TELEGRAM_TOKEN add karo")
+        return
+
+    app = build_app()
+    render_url = os.getenv("RENDER_EXTERNAL_URL")
+
+    if render_url:
+        # ☁️ Render — webhook mode
+        port = int(os.getenv("PORT", 8080))
+        webhook_url = f"{render_url}/webhook"
+        logger.info(f"🌐 Starting WEBHOOK mode: {webhook_url}")
+        asyncio.run(run_webhook(app, port, webhook_url))
+    else:
+        # 💻 Local — polling mode
+        logger.info("💻 Starting POLLING mode (local)")
+        print("🤖 Dark-Info Bot chalu hai… (polling)")
+        app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 
 if __name__ == "__main__":
